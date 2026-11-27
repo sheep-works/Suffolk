@@ -28,9 +28,11 @@ pub struct SegmentSpan {
 /// ### 主な対応ルール:
 /// 1. **日本語 / CJK**:
 ///    - `。`、`！`、`？` の直後で分割。
+///    - `！？` や `？！`、`！！`、`？？` などの連続した記号は分離せず、ひとかたまりの文末記号とみなします。
 ///    - かぎ括弧（`」`、`』`、`）`、`”` など）が直後にある場合は括弧の外側で分割。
 /// 2. **英語 / 西欧言語**:
 ///    - ピリオド `.`、`!`、`?` 直後に空白または改行がある場合に分割。
+///    - `!?` や `?!` などの連続記号はひとかたまりとして扱います。
 ///    - 一般略語（`Mr.`, `Dr.`, `e.g.`, `i.e.`, `etc.` 等）や数値（`1.5` 等）での誤分割を保護。
 /// 3. **プレースホルダー保護**:
 ///    - `{@0}`, `{@1}` などのトークン内部では絶対に分割しません。
@@ -62,11 +64,19 @@ pub fn split_sentences(text: &str) -> Vec<SegmentSpan> {
             continue;
         }
 
-        // CJK 句点・終止符: `。`, `！`, `？`
-        if c == '。' || c == '！' || c == '？' {
+        // CJK 句点・終止符: `。`, `！`, `？` など
+        if is_cjk_sentence_terminator(c) {
             let mut end_char_idx = i + 1;
-            // 閉じ括弧が直後に続く場合は含める（例: 「...。」や（...？））
-            while end_char_idx < n && is_cjk_closing_quote(chars[end_char_idx]) {
+
+            // 感嘆符・疑問符が連続している場合（例: `！？`, `？！`, `！！`, `？？` 等）はまとめて1つの文末記号群とみなす
+            if is_exclamation_or_question(c) {
+                while end_char_idx < n && is_exclamation_or_question(chars[end_char_idx]) {
+                    end_char_idx += 1;
+                }
+            }
+
+            // 閉じ括弧が直後に続く場合は含める（例: 「...。」や（...！？））
+            while end_char_idx < n && is_closing_quote(chars[end_char_idx]) {
                 end_char_idx += 1;
             }
 
@@ -122,13 +132,16 @@ pub fn split_sentences(text: &str) -> Vec<SegmentSpan> {
             let is_period = c == '.';
             let mut is_sentence_end = false;
 
-            // 次の文字が空白・引用符・または終端かチェック
+            // 次の文字が空白・引用符・CJK文字・または終端かチェック
             let next_char = if i + 1 < n { Some(chars[i + 1]) } else { None };
 
             if next_char.is_none() {
                 is_sentence_end = true;
             } else if let Some(nc) = next_char {
-                if nc == ' ' || nc == '\t' || nc == '\r' || nc == '\n' || is_latin_closing_quote(nc) {
+                // 連続する感嘆符・疑問符（例: `!?`, `?!`）の途中では分割しない
+                if !is_period && is_exclamation_or_question(nc) {
+                    is_sentence_end = false;
+                } else if nc == ' ' || nc == '\t' || nc == '\r' || nc == '\n' || is_closing_quote(nc) {
                     if is_period {
                         // 略語チェック & 数値チェック
                         if !is_abbreviation(&chars, start, i) && !is_numeric_decimal(&chars, i) {
@@ -137,13 +150,22 @@ pub fn split_sentences(text: &str) -> Vec<SegmentSpan> {
                     } else {
                         is_sentence_end = true;
                     }
+                } else if !is_period && !nc.is_ascii() {
+                    // 日本語などのテキスト内で半角 ! や ? が使われ、直後に空白がない場合
+                    is_sentence_end = true;
                 }
             }
 
             if is_sentence_end {
                 let mut end_char_idx = i + 1;
-                while end_char_idx < n && is_latin_closing_quote(chars[end_char_idx]) {
+                while end_char_idx < n && is_closing_quote(chars[end_char_idx]) {
                     end_char_idx += 1;
+                }
+
+                // 引用符の直後に引用の助詞「と」が続く場合は文の途中とみなす（CJK混在対応）
+                if end_char_idx < n && chars[end_char_idx] == 'と' {
+                    i = end_char_idx;
+                    continue;
                 }
 
                 let mut ws_end = end_char_idx;
@@ -190,6 +212,18 @@ fn is_cjk_closing_quote(c: char) -> bool {
 
 fn is_latin_closing_quote(c: char) -> bool {
     matches!(c, '"' | '\'' | ')' | ']' | '}')
+}
+
+fn is_closing_quote(c: char) -> bool {
+    is_cjk_closing_quote(c) || is_latin_closing_quote(c)
+}
+
+fn is_exclamation_or_question(c: char) -> bool {
+    matches!(c, '！' | '？' | '!' | '?' | '‼' | '⁇' | '⁉' | '⁈')
+}
+
+fn is_cjk_sentence_terminator(c: char) -> bool {
+    matches!(c, '。' | '！' | '？' | '‼' | '⁇' | '⁉' | '⁈')
 }
 
 fn is_numeric_decimal(chars: &[char], dot_idx: usize) -> bool {
@@ -315,6 +349,48 @@ mod tests {
         assert_eq!(spans[1].text, "あれはノートです！");
         assert_eq!(spans[2].text, "それは何ですか？");
         assert_eq!(spans[3].text, "「はい」と言った。");
+    }
+
+    #[test]
+    fn test_japanese_continuous_punctuation() {
+        // ！？ や ？！ の連続記号が分割されずに1つの文末記号として扱われること
+        let text = "本当ですか！？それはすごいですね？！信じられない！！";
+        let spans = split_sentences(text);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].text, "本当ですか！？");
+        assert_eq!(spans[1].text, "それはすごいですね？！");
+        assert_eq!(spans[2].text, "信じられない！！");
+
+        // 3つ以上の連続（！？！？ や ！！！）
+        let text2 = "ええっ！？！？まさか！！！本当ですか？？";
+        let spans2 = split_sentences(text2);
+        assert_eq!(spans2.len(), 3);
+        assert_eq!(spans2[0].text, "ええっ！？！？");
+        assert_eq!(spans2[1].text, "まさか！！！");
+        assert_eq!(spans2[2].text, "本当ですか？？");
+
+        // 引用符や括弧との組み合わせ
+        let text3 = "彼は「本当ですか！？」と言った。「あり得ません？！」";
+        let spans3 = split_sentences(text3);
+        assert_eq!(spans3.len(), 2);
+        assert_eq!(spans3[0].text, "彼は「本当ですか！？」と言った。");
+        assert_eq!(spans3[1].text, "「あり得ません？！」");
+
+        // 空白が付随する場合
+        let text4 = "本当ですか！？ それはすごいですね！";
+        let spans4 = split_sentences(text4);
+        assert_eq!(spans4.len(), 2);
+        assert_eq!(spans4[0].text, "本当ですか！？");
+        assert_eq!(spans4[0].trailing_ws, " ");
+        assert_eq!(spans4[1].text, "それはすごいですね！");
+
+        // 半角記号混在や特殊Unicode記号
+        let text5 = "何だって!?それは変だ⁉次の文。";
+        let spans5 = split_sentences(text5);
+        assert_eq!(spans5.len(), 3);
+        assert_eq!(spans5[0].text, "何だって!?");
+        assert_eq!(spans5[1].text, "それは変だ⁉");
+        assert_eq!(spans5[2].text, "次の文。");
     }
 
     #[test]
